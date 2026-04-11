@@ -261,12 +261,12 @@ export default function KakaoMap() {
           : '<span style="color:#9CA3AF;">요금 정보 없음</span>';
 
       const content =
-        '<div style="padding:10px 12px;min-width:170px;font-family:sans-serif;line-height:1.5;">' +
+        '<div style="padding:10px 12px 20px;min-width:170px;font-family:sans-serif;line-height:1.5;">' +
           `<strong style="font-size:13px;color:#111827;">${lot.name}</strong>` +
           `<p style="margin:3px 0 0;font-size:11px;color:#6B7280;">${lot.address}</p>` +
           `<p style="margin:3px 0 0;font-size:11px;">요금: ${feeHtml}</p>` +
           `<p style="margin:2px 0 0;font-size:11px;color:#9CA3AF;">${formatDistance(lot.distance)}</p>` +
-          `<a href="${detailHref}" style="display:inline-block;margin-top:6px;font-size:11px;color:#3B82F6;text-decoration:none;">상세보기 →</a>` +
+          `<a href="${detailHref}" style="display:inline-block;margin-top:12px;font-size:11px;color:#3B82F6;text-decoration:none;">상세보기 →</a>` +
         '</div>';
 
       const infowindow = new window.kakao.maps.InfoWindow({ content, removable: true });
