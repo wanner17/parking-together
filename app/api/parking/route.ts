@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-/** 위도·경도 두 점 사이 거리 (미터, Haversine) */
 function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const R = 6371000;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
@@ -13,11 +12,81 @@ function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number)
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+const ENDPOINT = 'https://api.data.go.kr/openapi/tn_pubr_prkplce_info_api';
+const PER_PAGE = 1000;
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24시간
+
+// 모듈 수준 캐시 (서버 프로세스 재시작 전까지 유지)
+let parkingCache: any[] = [];
+let cacheBuiltAt = 0;
+let cachePromise: Promise<void> | null = null;
+
+async function fetchPage(apiKey: string, page: number) {
+  const url = `${ENDPOINT}?serviceKey=${apiKey}&pageNo=${page}&numOfRows=${PER_PAGE}&type=json`;
+  console.log(`[parking-cache] fetchPage ${page}:`, url.slice(0, 80) + '...');
+  const res = await fetch(url, { cache: 'no-store' });
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`공공데이터 API ${res.status}: ${text.slice(0, 200)}`);
+  }
+  // 일부 레코드 문자열 필드에 JSON 비허용 제어문자(\x00-\x1F, \x7F)가 포함됨
+  // 미니파이드 JSON이므로 전체 제거해도 구조에 영향 없음
+  const sanitized = text.replace(/[\x00-\x1F\x7F]/g, '');
+  let data: any;
+  try {
+    data = JSON.parse(sanitized);
+  } catch (parseErr) {
+    console.warn(`[parking-cache] page ${page} JSON parse failed, skipping:`, parseErr);
+    return { items: [], totalCount: 0 };
+  }
+  console.log(`[parking-cache] page ${page} resultCode:`, data.response?.header?.resultCode, 'body keys:', Object.keys(data.response?.body ?? {}));
+  const body = data.response?.body;
+  const rawItem = body?.items?.item;
+  console.log(`[parking-cache] page ${page} items.item type:`, typeof rawItem, Array.isArray(rawItem) ? `array[${rawItem.length}]` : String(rawItem)?.slice(0, 80));
+  const raw = rawItem ?? body?.items ?? [];
+  return {
+    items: Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? [raw] : []),
+    totalCount: parseInt(body?.totalCount ?? '0'),
+  };
+}
+
+async function buildCache(apiKey: string): Promise<void> {
+  const { items: firstItems, totalCount } = await fetchPage(apiKey, 1);
+  const totalPages = Math.ceil(totalCount / PER_PAGE);
+  console.log(`[parking-cache] 전체 ${totalCount}건, ${totalPages}페이지 로드 시작`);
+
+  const allItems = [...firstItems];
+
+  // 나머지 페이지를 배치 3개씩 병렬 요청 (과도한 동시 연결로 인한 ECONNRESET 방지)
+  const BATCH = 3;
+  for (let i = 2; i <= totalPages; i += BATCH) {
+    const pages = Array.from({ length: Math.min(BATCH, totalPages - i + 1) }, (_, j) => i + j);
+    const results = await Promise.all(pages.map((p) => fetchPage(apiKey, p)));
+    for (const r of results) allItems.push(...r.items);
+  }
+
+  parkingCache = allItems;
+  cacheBuiltAt = Date.now();
+  console.log(`[parking-cache] 캐시 완료: ${allItems.length}건`);
+}
+
+async function ensureCache(apiKey: string): Promise<void> {
+  if (parkingCache.length > 0 && Date.now() - cacheBuiltAt < CACHE_TTL_MS) return;
+
+  // 동시 요청이 와도 빌드는 한 번만
+  if (!cachePromise) {
+    cachePromise = buildCache(apiKey).finally(() => {
+      cachePromise = null;
+    });
+  }
+  await cachePromise;
+}
+
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
   const lat = parseFloat(searchParams.get('lat') ?? '');
   const lng = parseFloat(searchParams.get('lng') ?? '');
-  const radiusM = parseInt(searchParams.get('radius') ?? '1000'); // 기본 1km
+  const radiusM = parseInt(searchParams.get('radius') ?? '1000');
 
   if (isNaN(lat) || isNaN(lng)) {
     return NextResponse.json({ error: 'lat, lng 파라미터가 필요합니다.' }, { status: 400 });
@@ -31,70 +100,54 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  // 위도 1° ≈ 111km, 경도 1° ≈ 88km(서울 기준) → bounding box 계산
-  const latDelta = radiusM / 111000;
-  const lngDelta = radiusM / 88000;
-
-  // 공공데이터포털 service key는 이미 URL 인코딩된 값이므로
-  // URLSearchParams를 통하면 이중 인코딩됨 → 쿼리스트링을 직접 조합
-  const params = new URLSearchParams({
-    page: '1',
-    perPage: '50',
-    [`cond[위도::GTE]`]: String(lat - latDelta),
-    [`cond[위도::LTE]`]: String(lat + latDelta),
-    [`cond[경도::GTE]`]: String(lng - lngDelta),
-    [`cond[경도::LTE]`]: String(lng + lngDelta),
-  });
-
-  const endpoint =
-    'https://api.odcloud.kr/api/15070282/v1/uddi:e64df9b9-9fc6-472d-b0c5-40ebb4aa1d95';
-  // serviceKey만 raw로 붙여 이중 인코딩 방지
-  const fetchUrl = `${endpoint}?serviceKey=${apiKey}&${params.toString()}`;
-
-  const res = await fetch(fetchUrl, { next: { revalidate: 300 } }); // 5분 캐시
-  if (!res.ok) {
-    const body = await res.text().catch(() => '');
-    return NextResponse.json(
-      { error: '공공데이터포털 API 호출 실패', status: res.status, detail: body },
-      { status: res.status }
-    );
+  try {
+    await ensureCache(apiKey);
+  } catch (e) {
+    console.error('[parking-cache] 빌드 실패:', e);
+    return NextResponse.json({ error: '주차장 데이터 로드 실패', detail: String(e) }, { status: 502 });
   }
 
-  const raw = await res.json();
-  const items: any[] = raw.data ?? [];
+  // 공공데이터에 prkplceNo 중복 레코드가 존재하므로 사전 제거
+  const seen = new Set<string>();
+  const dedupedCache = parkingCache.filter((item) => {
+    if (seen.has(item.prkplceNo)) return false;
+    seen.add(item.prkplceNo);
+    return true;
+  });
 
-  // 거리 계산 후 반경 내 항목만 필터링, 가까운 순 정렬
-  const parkingLots = items
+  const parkingLots = dedupedCache
     .map((item) => {
-      const itemLat = parseFloat(item['위도']);
-      const itemLng = parseFloat(item['경도']);
+      const itemLat = parseFloat(item.latitude);
+      const itemLng = parseFloat(item.longitude);
+      if (isNaN(itemLat) || isNaN(itemLng)) return null;
       const distance = haversineMeters(lat, lng, itemLat, itemLng);
+      if (distance > radiusM) return null;
       return {
-        id: item['관리번호'] ?? '',
-        name: item['주차장명'] ?? '',
-        type: item['주차장유형구분코드명'] ?? '',
-        address: item['소재지도로명주소'] || item['소재지지번주소'] || '',
-        phone: item['전화번호'] ?? '',
+        id: item.prkplceNo ?? '',
+        name: item.prkplceNm ?? '',
+        type: item.prkplceSe ?? '',
+        address: item.rdnmadr || item.lnmadr || '',
+        phone: item.phoneNumber ?? '',
         lat: itemLat,
         lng: itemLng,
         distance: Math.round(distance),
-        isFree: item['유료무료구분코드명'] === '무료',
-        freeLabel: item['유료무료구분코드명'] ?? '',
-        baseTime: parseInt(item['기본주차시간'] ?? '0') || 0,    // 분
-        baseFee: parseInt(item['기본주차요금'] ?? '0') || 0,     // 원
-        addTime: parseInt(item['추가단위시간'] ?? '0') || 0,
-        addFee: parseInt(item['추가단위요금'] ?? '0') || 0,
-        weekdayStart: item['평일운영시작시각'] ?? '',
-        weekdayEnd: item['평일운영종료시각'] ?? '',
-        saturdayStart: item['토요일운영시작시각'] ?? '',
-        saturdayEnd: item['토요일운영종료시각'] ?? '',
-        holidayStart: item['공휴일운영시작시각'] ?? '',
-        holidayEnd: item['공휴일운영종료시각'] ?? '',
-        managingOrg: item['관리기관명'] ?? '',
-        capacity: parseInt(item['총주차면'] ?? '0') || 0,
+        isFree: item.parkingchrgeInfo === '무료',
+        freeLabel: item.parkingchrgeInfo ?? '',
+        baseTime: parseInt(item.basicTime ?? '0') || 0,
+        baseFee: parseInt(item.basicCharge ?? '0') || 0,
+        addTime: parseInt(item.addUnitTime ?? '0') || 0,
+        addFee: parseInt(item.addUnitCharge ?? '0') || 0,
+        weekdayStart: item.weekdayOperOpenHhmm ?? '',
+        weekdayEnd: item.weekdayOperColseHhmm ?? '',
+        saturdayStart: item.satOperOperOpenHhmm ?? '',
+        saturdayEnd: item.satOperCloseHhmm ?? '',
+        holidayStart: item.holidayOperOpenHhmm ?? '',
+        holidayEnd: item.holidayCloseOpenHhmm ?? '',
+        managingOrg: item.institutionNm ?? '',
+        capacity: parseInt(item.prkcmprt ?? '0') || 0,
       };
     })
-    .filter((lot) => !isNaN(lot.lat) && !isNaN(lot.lng) && lot.distance <= radiusM)
+    .filter((lot): lot is NonNullable<typeof lot> => lot !== null)
     .sort((a, b) => a.distance - b.distance);
 
   return NextResponse.json({ parkingLots, total: parkingLots.length });
